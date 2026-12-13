@@ -92,13 +92,6 @@ symlinks and secrets files before provisioning new ones."
                              extra-links-directory #:key verbose?)
   "Create SECRET by calling SOPS.  Secrets are created in SECRETS-DIRECTORY
 and can be symlinked to EXTRA-LINKS-DIRECTORY, depending on user configuration."
-  (define (sops-fails? command)
-    (with-error-to-file "/dev/null"
-      (lambda ()
-        (with-output-to-file "/dev/null"
-          (lambda ()
-            (define status (status:exit-val (apply system* command)))
-            (> status 0))))))
   ;; Actually decrypt secrets
   ((match-lambda
      ((key secrets-file user group permissions output-type path derived-name)
@@ -108,7 +101,7 @@ and can be symlinked to EXTRA-LINKS-DIRECTORY, depending on user configuration."
               (string-append extra-links-directory "/" derived-name))
              (uid (passwd:uid
                    (getpwnam user)))
-             (gid (passwd:uid
+             (gid (group:gid
                    (getgrnam group)))
              (command
               `(,sops "-d"
@@ -121,50 +114,34 @@ and can be symlinked to EXTRA-LINKS-DIRECTORY, depending on user configuration."
         (when verbose?
           (format (current-error-port) "Running~{ ~a~}~%" command))
 
-        (when (sops-fails? command)
-          (format (current-error-port)
-                  "SOPS command failed, secret '~a' won't be provisioned...~%"
-                  key)
-          (exit 1))
-
         (mkdir-p (dirname output))
 
-        ;; First, create a temporary file
+        ;; Decrypt once, and publish only the complete file with its final
+        ;; ownership and permissions.  Other secrets may share this directory.
         (let* ((port (mkstemp (string-append (dirname output)
                                              "/secret-XXXXXX")))
-               (tmp (port-filename port)))
-          ;; Set it read/write only for the current user
-          (chmod port #o600)
-          ;; Write the secret
-          (spawn sops command #:output port)
-          (close-port port)
-
-          ;; Rename the temporary file to its actual name
-          (rename-file tmp output))
+               (tmp (port-filename port))
+               (published? #f))
+          (dynamic-wind
+            (lambda () #t)
+            (lambda ()
+              (let ((status (cdr (waitpid (spawn sops command #:output port)))))
+                (close-port port)
+                (unless (zero? status)
+                  (error "SOPS command failed" key status)))
+              (when (= (getuid) 0)
+                (chown tmp uid gid))
+              (chmod tmp permissions)
+              (rename-file tmp output)
+              (set! published? #t))
+            (lambda ()
+              (unless (port-closed? port)
+                (close-port port))
+              (unless published?
+                (delete-file tmp)))))
 
         (when verbose?
           (format (current-error-port) "~a has been created.~%" output))
-
-        ;; Setting owner is supported only in the system service
-        (when (= (getuid) 0)
-          (for-each
-           (lambda (file)
-             (when verbose?
-               (format
-                (current-error-port)
-                "Changing owner of ~a to ~a:~a~%" file uid gid))
-             (chown file uid gid))
-           (find-files
-            (string-append
-             secrets-directory "/" (first (string-split derived-name #\/)))
-            #:directories? #t)))
-
-        ;; Permissions are supported regardless
-        (chmod output permissions)
-        (when verbose?
-          (format
-           (current-error-port)
-           "Setting ~a's permissions to ~a~%" output permissions))
 
         (when path
           ;; First try to setup the symlink
